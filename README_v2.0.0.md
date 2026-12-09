@@ -1,17 +1,17 @@
-# RepoMind v0.4.0 --- Streaming, Reranking, Incremental Sync & Cache
+# RepoMind v2.0.0 --- Streaming, Reranking, Incremental Sync & Cache
 
 RepoMind is a local codebase assistant for exploring public GitHub
 repositories. It parses source files into meaningful code units,
 retrieves relevant context, and uses a local language model to answer
 questions with references to the original files.
 
-Version `v0.4.0` focuses on improving the query experience and avoiding
+Version `v2.0.0` focuses on improving the query experience and avoiding
 unnecessary work when repositories are updated or questions are
 repeated. It adds cross-encoder reranking, streamed responses,
 incremental repository synchronization, and a persistent SQLite answer
 cache.
 
-## What's new in v0.4.0
+## What's new in v2.0.0
 
 -   **Two-stage retrieval with reranking:** Hybrid retrieval first
     collects up to 15 candidates using dense embeddings

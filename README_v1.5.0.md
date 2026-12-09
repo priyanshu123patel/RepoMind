@@ -1,17 +1,17 @@
-# RepoMind v0.2.0 --- CPU/GPU Selectable Edition
+# RepoMind v1.5.0 --- CPU/GPU Selectable Edition
 
 RepoMind helps developers explore public GitHub repositories by asking
 questions about their code. It uses syntax-aware chunking and hybrid
 retrieval to find relevant source code, then generates answers locally
 with references to the files and lines used.
 
-Version `v0.2.0` builds on the baseline MVP by adding a choice of
+Version `v1.5.0` builds on the baseline MVP by adding a choice of
 execution device. Users can select automatic device selection, NVIDIA
 GPU execution, or CPU-only execution from the Streamlit interface. The
 defaults and model choices have also been adjusted with lower-memory
 systems in mind.
 
-## What's new in v0.2.0
+## What's new in v1.5.0
 
 -   **CPU/GPU selection in the interface:** The application checks for
     NVIDIA GPU availability using PyTorch CUDA support and `nvidia-smi`.

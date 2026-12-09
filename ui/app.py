@@ -15,6 +15,11 @@ def fetch_repos() -> list[dict]:
     except Exception:
         return []
 
+def extract_error_detail(resp: requests.Response, fallback: str) -> str:
+    try:
+        return resp.json().get("detail", fallback)
+    except Exception:
+        return resp.text or f"HTTP {resp.status_code}: {fallback}"
 
 def fetch_hardware() -> dict:
     try:
@@ -30,7 +35,7 @@ if "messages" not in st.session_state:
 
 with st.sidebar:
     st.title("🧠 RepoMind")
-    st.caption("AST-Aware Hybrid RAG + Cross-Encoder Reranking")
+    st.caption("AST Hybrid RAG + Incremental Git Sync + SQLite Cache")
 
     st.subheader("⚙️ Compute & Retrieval")
     hw = fetch_hardware()
@@ -53,18 +58,9 @@ with st.sidebar:
         ["ibm/granite4:3b", "llama3.2:3b", "phi4-mini", "codegemma:7b"],
         help="3B models fit completely inside 4 GB VRAM without touching system RAM.",
     )
-    use_reranker = st.checkbox(
-        "Cross-Encoder Reranker",
-        value=True,
-        help="Reranks top 15 hybrid candidates down to top_k using ms-marco-MiniLM-L-6-v2.",
-    )
-    top_k = st.slider(
-        "Final Context Chunks (top_k)",
-        min_value=1,
-        max_value=8,
-        value=3,
-        help="3 reranked chunks give higher precision while keeping GPU VRAM usage low.",
-    )
+    use_reranker = st.checkbox("Cross-Encoder Reranker", value=True)
+    use_cache = st.checkbox("Use SQLite Answer Cache", value=True)
+    top_k = st.slider("Final Context Chunks (top_k)", min_value=1, max_value=8, value=3)
 
     st.divider()
     st.subheader("1. Index New Repository")
@@ -73,7 +69,7 @@ with st.sidebar:
         if not repo_url.strip():
             st.warning("Enter a valid GitHub repository URL.")
         else:
-            with st.spinner(f"Cloning, parsing AST, and indexing on {compute_mode.upper()}..."):
+            with st.spinner(f"Syncing and indexing on {compute_mode.upper()}..."):
                 try:
                     resp = requests.post(
                         f"{API_BASE}/ingest",
@@ -82,10 +78,19 @@ with st.sidebar:
                     )
                     if resp.status_code == 200:
                         data = resp.json()
-                        st.success(f"Indexed {data['repo_name']} ({data['chunk_count']} chunks)")
+                        mode = data.get("sync_mode", "full")
+                        if mode == "unchanged":
+                            st.info(f"{data['repo_name']} is already up to date ({data['commit_sha']}).")
+                        elif mode == "incremental":
+                            st.success(
+                                f"Incremental sync: updated {data['files_updated']} file(s), "
+                                f"deleted {data['files_deleted']} file(s)."
+                            )
+                        else:
+                            st.success(f"Full index complete: {data['repo_name']} ({data['chunk_count']} chunks)")
                         st.rerun()
                     else:
-                        st.error(resp.json().get("detail", "Ingestion failed."))
+                        st.error(extract_error_detail(resp, "Ingestion failed."))
                 except Exception as exc:
                     st.error(f"Backend unreachable: {exc}")
 
@@ -103,6 +108,34 @@ with st.sidebar:
         col1, col2 = st.columns(2)
         col1.metric("Files", selected_repo["file_count"])
         col2.metric("AST Chunks", selected_repo["chunk_count"])
+
+        sync_col1, sync_col2 = st.columns(2)
+        with sync_col1:
+            if st.button("🔄 Sync Diff", use_container_width=True, help="Fetch latest commits and embed only modified files"):
+                with st.spinner("Checking git diff..."):
+                    resp = requests.post(
+                        f"{API_BASE}/ingest",
+                        json={
+                            "repo_url": selected_repo["repo_url"],
+                            "compute_mode": compute_mode,
+                            "force_full": False,
+                        },
+                        timeout=600,
+                    )
+                    if resp.status_code == 200:
+                        d = resp.json()
+                        if d.get("sync_mode") == "unchanged":
+                            st.toast("Repository is already at the latest commit.")
+                        else:
+                            st.toast(f"Synced ({d.get('sync_mode')}): {d.get('files_updated')} updated, {d.get('files_deleted')} deleted.")
+                        st.rerun()
+                    else:
+                        st.error(extract_error_detail(resp, "Sync failed."))
+
+        with sync_col2:
+            if st.button("🧹 Clear Cache", use_container_width=True, help="Clear cached SQLite answers for this repo"):
+                requests.delete(f"{API_BASE}/cache", params={"repo_id": selected_repo["repo_id"]}, timeout=5)
+                st.toast("SQLite answer cache cleared for this repository.")
 
         if selected_repo.get("languages"):
             st.caption("Languages: " + ", ".join(f"{k} ({v})" for k, v in selected_repo["languages"].items()))
@@ -154,6 +187,7 @@ if prompt:
                         "compute_mode": compute_mode,
                         "model_name": model_choice,
                         "use_reranker": use_reranker,
+                        "use_cache": use_cache,
                     },
                     stream=True,
                     timeout=(15, 600),
@@ -178,7 +212,7 @@ if prompt:
             except Exception as exc:
                 stream_state["error"] = str(exc)
 
-        with st.spinner("Retrieving & reranking code chunks..."):
+        with st.spinner("Checking cache & retrieving code chunks..."):
             answer = st.write_stream(token_stream())
 
         if stream_state["error"]:

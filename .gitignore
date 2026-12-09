@@ -16,3 +16,7 @@ venv/
 
 README.md
 README_v2.0.0.md
+data/
+source/
+venv/
+.vscode/

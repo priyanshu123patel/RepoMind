@@ -1,4 +1,4 @@
-# RepoMind v0.1.0 --- Baseline MVP
+# RepoMind v1.0.0 --- Baseline MVP
 
 RepoMind is a locally run codebase assistant that helps developers
 explore public GitHub repositories. It indexes source code and

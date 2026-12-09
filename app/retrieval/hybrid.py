@@ -87,7 +87,6 @@ def _tokenize_code(text: str) -> list[str]:
             expanded.extend(part for part in tok.split("_") if part)
     return expanded
 
-
 class HybridCodeRetriever:
     def __init__(self, repo_id: str, device: str = "auto"):
         self.repo_id = repo_id
@@ -148,6 +147,48 @@ class HybridCodeRetriever:
         self._rebuild_bm25()
         return len(chunks)
 
+    def update_files(
+            self,
+            files_to_delete: list[str],
+            new_chunks: list[dict],
+            repo_meta: dict,
+            batch_size: int = 64,
+        ) -> int:
+            """Deletes stale file vectors and embeds only newly added/modified chunks."""
+            for rel_path in set(files_to_delete):
+                self.collection.delete(where={"file_path": rel_path})
+
+            if new_chunks:
+                for start in range(0, len(new_chunks), batch_size):
+                    batch = new_chunks[start:start + batch_size]
+                    texts = [c["text"] for c in batch]
+                    embeddings = self.embedder.encode(
+                        texts, normalize_embeddings=True, show_progress_bar=False
+                    ).tolist()
+                    ids = [
+                        f"{c['metadata']['file_path']}:{c['metadata']['start_line']}-{c['metadata']['end_line']}:{start + i}"
+                        for i, c in enumerate(batch)
+                    ]
+                    metadatas = [c["metadata"] for c in batch]
+
+                    self.collection.upsert(
+                        ids=ids,
+                        documents=texts,
+                        embeddings=embeddings,
+                        metadatas=metadatas,
+                    )
+
+            self.collection.modify(
+                metadata={
+                    "repo_url": repo_meta["repo_url"],
+                    "default_branch": repo_meta["default_branch"],
+                    "commit_sha": repo_meta["commit_sha"],
+                    "owner": repo_meta["owner"],
+                    "repo_name": repo_meta["repo_name"],
+                }
+            )
+            self._rebuild_bm25()
+            return self.collection.count()
     def _rebuild_bm25(self) -> None:
         all_data = self.collection.get(include=["documents", "metadatas"])
         ids = all_data["ids"] or []
@@ -225,3 +266,4 @@ class HybridCodeRetriever:
             candidates.sort(key=lambda item: item["score"], reverse=True)
 
         return candidates[:top_k]
+    
