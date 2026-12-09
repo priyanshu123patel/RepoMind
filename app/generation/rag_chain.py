@@ -1,6 +1,7 @@
+from collections.abc import Iterator
 import ollama
-import torch
 from app.config import settings
+from app.retrieval.hybrid import has_nvidia_gpu
 
 SYSTEM_PROMPT = """You are RepoMind, an expert software architecture and codebase intelligence assistant.
 Answer the user's question strictly using ONLY the retrieved code snippets below.
@@ -9,7 +10,7 @@ Rules:
 1. Cite every technical claim inline using exact file and line ranges in the format `[file_path:start_line-end_line]`.
 2. Explain how functions, classes, and modules interact based on the actual code shown.
 3. If the provided context does not contain enough code to fully answer the question, explicitly state what is missing rather than guessing.
-4. Keep explanations clear, structured, and grounded in the source code."""
+4. Keep explanations concise, structured, and grounded in the source code."""
 
 
 def build_github_permalink(repo_meta: dict, chunk_meta: dict) -> str:
@@ -23,20 +24,13 @@ def build_github_permalink(repo_meta: dict, chunk_meta: dict) -> str:
     return f"{repo_url}/blob/{branch}/{file_path}#L{start_line}-L{end_line}"
 
 
-def generate_answer(
+def prepare_rag_context(
     question: str,
     retrieved_chunks: list[dict],
     repo_meta: dict,
     compute_mode: str = "auto",
-    model_name: str | None = None,
-) -> dict:
-    if not retrieved_chunks:
-        return {
-            "answer": "No relevant code snippets were found in the indexed repository.",
-            "citations": [],
-            "execution_device": "none",
-        }
-
+) -> tuple[str, list[dict], dict, str]:
+    """Builds the grounded prompt, citation list, Ollama options, and execution device label."""
     context_blocks = []
     citations = []
 
@@ -69,29 +63,62 @@ def generate_answer(
     )
 
     mode = compute_mode.lower().strip()
-    use_gpu = (mode == "gpu" and torch.cuda.is_available()) or (
-        mode == "auto" and torch.cuda.is_available()
-    )
+    gpu_present = has_nvidia_gpu()
+    use_gpu = (mode == "gpu" and gpu_present) or (mode == "auto" and gpu_present)
 
     ollama_options = {
         "temperature": 0.1,
-        "num_ctx": 4096,  # Prevents RAM/VRAM spikes on 4 GB GPUs
-        "num_gpu": -1 if use_gpu else 0,  # -1 = full GPU offload, 0 = strict CPU only
+        "num_ctx": 4096,
+        "num_gpu": -1 if use_gpu else 0,
     }
+    exec_device = "GPU (CUDA)" if use_gpu else "CPU"
+    return user_prompt, citations, ollama_options, exec_device
 
+
+def stream_answer_tokens(
+    user_prompt: str,
+    ollama_options: dict,
+    model_name: str | None = None,
+) -> Iterator[str]:
+    """Yields text tokens live from Ollama as they are generated."""
     selected_model = model_name or settings.ollama_model
     client = ollama.Client(host=settings.ollama_host, timeout=600.0)
-    response = client.chat(
+    stream = client.chat(
         model=selected_model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
         options=ollama_options,
+        stream=True,
     )
+    for part in stream:
+        token = part.get("message", {}).get("content", "")
+        if token:
+            yield token
 
+
+def generate_answer(
+    question: str,
+    retrieved_chunks: list[dict],
+    repo_meta: dict,
+    compute_mode: str = "auto",
+    model_name: str | None = None,
+) -> dict:
+    """Non-streaming fallback kept for REST API compatibility."""
+    if not retrieved_chunks:
+        return {
+            "answer": "No relevant code snippets were found in the indexed repository.",
+            "citations": [],
+            "execution_device": "none",
+        }
+
+    user_prompt, citations, ollama_options, exec_device = prepare_rag_context(
+        question, retrieved_chunks, repo_meta, compute_mode
+    )
+    full_text = "".join(stream_answer_tokens(user_prompt, ollama_options, model_name))
     return {
-        "answer": response["message"]["content"],
+        "answer": full_text,
         "citations": citations,
-        "execution_device": "GPU (CUDA)" if use_gpu else "CPU",
+        "execution_device": exec_device,
     }

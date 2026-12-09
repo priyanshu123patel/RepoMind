@@ -1,3 +1,4 @@
+import json
 import requests
 import streamlit as st
 
@@ -29,9 +30,9 @@ if "messages" not in st.session_state:
 
 with st.sidebar:
     st.title("🧠 RepoMind")
-    st.caption("AST-Aware Hybrid RAG for GitHub Repositories")
+    st.caption("AST-Aware Hybrid RAG + Cross-Encoder Reranking")
 
-    st.subheader("⚙️ Compute Hardware")
+    st.subheader("⚙️ Compute & Retrieval")
     hw = fetch_hardware()
     if hw.get("cuda_available"):
         st.success(f"GPU Detected: {hw['gpu_name']} ({hw['vram_gb']} GB)")
@@ -50,9 +51,20 @@ with st.sidebar:
     model_choice = st.selectbox(
         "Ollama Model",
         ["ibm/granite4:3b", "llama3.2:3b", "phi4-mini", "codegemma:7b"],
-        help="ibm/granite4:3b and llama3.2:3b fit completely inside 4 GB VRAM without touching system RAM.",
+        help="3B models fit completely inside 4 GB VRAM without touching system RAM.",
     )
-    top_k = st.slider("Context Chunks (top_k)", min_value=2, max_value=8, value=4 if compute_mode == "cpu" else 5)
+    use_reranker = st.checkbox(
+        "Cross-Encoder Reranker",
+        value=True,
+        help="Reranks top 15 hybrid candidates down to top_k using ms-marco-MiniLM-L-6-v2.",
+    )
+    top_k = st.slider(
+        "Final Context Chunks (top_k)",
+        min_value=1,
+        max_value=8,
+        value=3,
+        help="3 reranked chunks give higher precision while keeping GPU VRAM usage low.",
+    )
 
     st.divider()
     st.subheader("1. Index New Repository")
@@ -100,7 +112,7 @@ with st.sidebar:
 
 if not selected_repo:
     st.markdown("### Welcome to RepoMind")
-    st.write("Select your compute mode (CPU or GPU) in the sidebar and index a public GitHub repository to begin.")
+    st.write("Select your compute mode in the sidebar and index a public GitHub repository to begin.")
     st.stop()
 
 repo_id = selected_repo["repo_id"]
@@ -118,7 +130,7 @@ for msg in st.session_state.messages[repo_id]:
             with st.expander(f"View {len(msg['citations'])} Cited Source References"):
                 for cite in msg["citations"]:
                     st.markdown(
-                        f"**[`{cite['ref']}`]({cite['github_url']})** · `{cite['node_type']}` · RRF Score: `{cite['score']}`"
+                        f"**[`{cite['ref']}`]({cite['github_url']})** · `{cite['node_type']}` · Rerank Score: `{cite['score']}`"
                     )
                     st.code(cite["snippet"], language=cite["language"])
 
@@ -129,44 +141,64 @@ if prompt:
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        with st.spinner(f"Running retrieval & {model_choice} on {compute_mode.upper()}..."):
+        stream_state = {"citations": [], "device": "", "error": None}
+
+        def token_stream():
             try:
-                res = requests.post(
-                    f"{API_BASE}/query",
+                with requests.post(
+                    f"{API_BASE}/query/stream",
                     json={
                         "repo_id": repo_id,
                         "question": prompt,
                         "top_k": top_k,
                         "compute_mode": compute_mode,
                         "model_name": model_choice,
+                        "use_reranker": use_reranker,
                     },
-                    timeout=600,
-                )
-                if res.status_code == 200:
-                    payload = res.json()
-                    answer = payload["answer"]
-                    citations = payload["citations"]
-                    exec_device = payload.get("execution_device", "")
+                    stream=True,
+                    timeout=(15, 600),
+                ) as res:
+                    if res.status_code != 200:
+                        stream_state["error"] = f"HTTP {res.status_code}: {res.text}"
+                        return
 
-                    st.markdown(answer)
-                    if exec_device:
-                        st.caption(f"Executed on: {exec_device}")
-
-                    if citations:
-                        with st.expander(f"View {len(citations)} Cited Source References"):
-                            for cite in citations:
-                                st.markdown(
-                                    f"**[`{cite['ref']}`]({cite['github_url']})** · `{cite['node_type']}` · RRF Score: `{cite['score']}`"
-                                )
-                                st.code(cite["snippet"], language=cite["language"])
-
-                    st.session_state.messages[repo_id].append({
-                        "role": "assistant",
-                        "content": answer,
-                        "citations": citations,
-                        "device": exec_device,
-                    })
-                else:
-                    st.error(res.json().get("detail", "Query failed."))
+                    for raw_line in res.iter_lines(decode_unicode=True):
+                        if not raw_line:
+                            continue
+                        event = json.loads(raw_line)
+                        ev_type = event.get("type")
+                        if ev_type == "meta":
+                            stream_state["citations"] = event.get("citations", [])
+                            stream_state["device"] = event.get("execution_device", "")
+                        elif ev_type == "token":
+                            yield event.get("content", "")
+                        elif ev_type == "error":
+                            stream_state["error"] = event.get("detail", "Streaming error")
+                            return
             except Exception as exc:
-                st.error(f"Request error: {exc}")
+                stream_state["error"] = str(exc)
+
+        with st.spinner("Retrieving & reranking code chunks..."):
+            answer = st.write_stream(token_stream())
+
+        if stream_state["error"]:
+            st.error(stream_state["error"])
+        else:
+            if stream_state["device"]:
+                st.caption(f"Executed on: {stream_state['device']}")
+
+            citations = stream_state["citations"]
+            if citations:
+                with st.expander(f"View {len(citations)} Cited Source References"):
+                    for cite in citations:
+                        st.markdown(
+                            f"**[`{cite['ref']}`]({cite['github_url']})** · `{cite['node_type']}` · Rerank Score: `{cite['score']}`"
+                        )
+                        st.code(cite["snippet"], language=cite["language"])
+
+            st.session_state.messages[repo_id].append({
+                "role": "assistant",
+                "content": str(answer),
+                "citations": citations,
+                "device": stream_state["device"],
+            })

@@ -4,11 +4,12 @@ import subprocess
 import chromadb
 import torch
 from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from app.config import settings
 
 _EMBEDDERS: dict[str, SentenceTransformer] = {}
+_RERANKER: CrossEncoder | None = None
 
 
 def has_nvidia_gpu() -> bool:
@@ -24,8 +25,7 @@ def has_nvidia_gpu() -> bool:
 
 
 def detect_gpu_info() -> dict:
-    has_cuda = torch.cuda.is_available()
-    if has_cuda:
+    if torch.cuda.is_available():
         gpu_name = torch.cuda.get_device_name(0)
         vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2)
         return {"cuda_available": True, "gpu_name": gpu_name, "vram_gb": vram_gb}
@@ -66,6 +66,14 @@ def get_embedder(device: str = "cpu") -> SentenceTransformer:
             settings.embedding_model, device=resolved
         )
     return _EMBEDDERS[resolved]
+
+
+def get_reranker() -> CrossEncoder:
+    global _RERANKER
+    if _RERANKER is None:
+        # Keep reranker on CPU (~90 MB) so all 4 GB VRAM remains available for the LLM
+        _RERANKER = CrossEncoder(settings.reranker_model, device="cpu")
+    return _RERANKER
 
 
 def _tokenize_code(text: str) -> list[str]:
@@ -159,29 +167,29 @@ class HybridCodeRetriever:
     def get_repo_metadata(self) -> dict:
         return dict(self.collection.metadata or {})
 
-    def search(self, query: str, top_k: int = 8) -> list[dict]:
+    def search(self, query: str, top_k: int = 3, use_reranker: bool = True) -> list[dict]:
         total_docs = len(self.doc_store)
         if total_docs == 0:
             return []
 
-        n_candidates = min(total_docs, top_k * 3)
+        pool_size = min(total_docs, max(top_k * 4, settings.rerank_candidate_pool))
 
-        # 1. Dense semantic search
+        # Stage 1A: Dense semantic search
         q_emb = self.embedder.encode(
             [query], normalize_embeddings=True, show_progress_bar=False
         ).tolist()
-        dense_res = self.collection.query(query_embeddings=q_emb, n_results=n_candidates)
+        dense_res = self.collection.query(query_embeddings=q_emb, n_results=pool_size)
         dense_ids = dense_res["ids"][0] if dense_res["ids"] else []
 
-        # 2. Sparse BM25 keyword search
+        # Stage 1B: Sparse BM25 keyword search
         sparse_indices: list[int] = []
         if self.bm25 is not None:
             scores = self.bm25.get_scores(_tokenize_code(query))
             sparse_indices = sorted(
                 range(len(scores)), key=lambda i: scores[i], reverse=True
-            )[:n_candidates]
+            )[:pool_size]
 
-        # 3. Reciprocal Rank Fusion (RRF)
+        # Stage 1C: Reciprocal Rank Fusion (RRF)
         rrf_scores: dict[str, float] = {}
         k = 60
         for rank, doc_id in enumerate(dense_ids):
@@ -191,18 +199,29 @@ class HybridCodeRetriever:
             doc_id = self.doc_store[idx][0]
             rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + 1.0 / (k + rank + 1)
 
-        ranked_ids = sorted(
+        candidate_ids = sorted(
             rrf_scores, key=lambda doc_id: rrf_scores[doc_id], reverse=True
-        )[:top_k]
+        )[:pool_size]
         lookup = {doc_id: (doc, meta) for doc_id, doc, meta in self.doc_store}
 
-        results = []
-        for doc_id in ranked_ids:
-            doc, meta = lookup[doc_id]
-            results.append({
+        candidates = [
+            {
                 "id": doc_id,
+                "rrf_score": round(rrf_scores[doc_id], 5),
                 "score": round(rrf_scores[doc_id], 5),
-                "text": doc,
-                "metadata": meta,
-            })
-        return results
+                "text": lookup[doc_id][0],
+                "metadata": lookup[doc_id][1],
+            }
+            for doc_id in candidate_ids
+        ]
+
+        # Stage 2: Cross-Encoder Reranking
+        if use_reranker and len(candidates) > 1:
+            reranker = get_reranker()
+            pairs = [(query, c["text"]) for c in candidates]
+            rerank_scores = reranker.predict(pairs, show_progress_bar=False)
+            for item, r_score in zip(candidates, rerank_scores):
+                item["score"] = round(float(r_score), 4)
+            candidates.sort(key=lambda item: item["score"], reverse=True)
+
+        return candidates[:top_k]
