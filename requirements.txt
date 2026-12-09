@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+gitpython
+pathspec
+tree-sitter
+tree-sitter-language-pack
+chromadb
+sentence-transformers
+rank-bm25
+ollama
+streamlit
+pydantic-settings
+requests
