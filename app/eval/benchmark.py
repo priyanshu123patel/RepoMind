@@ -4,13 +4,30 @@ import time
 import requests
 
 API_BASE = "http://127.0.0.1:8000"
-REPO_ID = "tiangolo__fastapi"  # Replace with an indexed repo_id from /repos
+REPO_ID = ""  # Leave empty to auto-select the first indexed repository from /repos
 
 TEST_CASES = [
-    {"question": "How is the main application class initialized?", "expected_file": "applications.py"},
-    {"question": "Where are HTTP exceptions defined and handled?", "expected_file": "exceptions.py"},
-    {"question": "How does dependency injection resolve sub-dependencies?", "expected_file": "dependencies/utils.py"},
+    {"question": "How is the main application initialized?", "expected_file": "main.py"},
+    {"question": "How does retrieval and ranking work?", "expected_file": "hybrid.py"},
+    {"question": "How are prompts and citations formatted?", "expected_file": "rag_chain.py"},
 ]
+
+
+def get_target_repo() -> dict:
+    res = requests.get(f"{API_BASE}/repos", timeout=5)
+    res.raise_for_status()
+    repos = res.json().get("repositories", [])
+    if not repos:
+        raise RuntimeError("No repositories indexed yet. Index a repo in the UI first.")
+
+    if REPO_ID:
+        for r in repos:
+            if r["repo_id"] == REPO_ID:
+                return r
+        available = [r["repo_id"] for r in repos]
+        raise ValueError(f"REPO_ID '{REPO_ID}' not found. Available: {available}")
+
+    return repos[0]
 
 
 def get_vram_used_mb() -> float:
@@ -25,6 +42,10 @@ def get_vram_used_mb() -> float:
 
 
 def run_benchmark():
+    repo = get_target_repo()
+    target_repo_id = repo["repo_id"]
+    print(f"Benchmarking repo: {target_repo_id} (commit {repo['commit_sha']})\n")
+
     results = []
     for case in TEST_CASES:
         q = case["question"]
@@ -36,25 +57,36 @@ def run_benchmark():
         citations = []
         with requests.post(
             f"{API_BASE}/query/stream",
-            json={"repo_id": REPO_ID, "question": q, "top_k": 3, "use_cache": False},
+            json={"repo_id": target_repo_id, "question": q, "top_k": 3, "use_cache": False},
             stream=True,
+            timeout=600,
         ) as resp:
+            if resp.status_code != 200:
+                raise RuntimeError(f"/query/stream failed ({resp.status_code}): {resp.text}")
+
             for line in resp.iter_lines(decode_unicode=True):
                 if not line:
                     continue
                 ev = json.loads(line)
-                if ev["type"] == "meta":
-                    citations = ev["citations"]
-                elif ev["type"] == "token" and ttft is None:
+                ev_type = ev.get("type")
+                if ev_type == "meta":
+                    citations = ev.get("citations", [])
+                elif ev_type == "token" and ttft is None:
                     ttft = time.perf_counter() - t0
+                elif ev_type == "error":
+                    raise RuntimeError(f"Stream error: {ev.get('detail')}")
+
         total_cold = time.perf_counter() - t0
 
         # 2. Warm run (SQLite cache)
         t_cache_start = time.perf_counter()
-        requests.post(
+        warm_resp = requests.post(
             f"{API_BASE}/query",
-            json={"repo_id": REPO_ID, "question": q, "top_k": 3, "use_cache": True},
+            json={"repo_id": target_repo_id, "question": q, "top_k": 3, "use_cache": True},
+            timeout=60,
         )
+        if warm_resp.status_code != 200:
+            raise RuntimeError(f"/query failed ({warm_resp.status_code}): {warm_resp.text}")
         total_cached = (time.perf_counter() - t_cache_start) * 1000  # ms
 
         hit = any(expected in c["file_path"] for c in citations)

@@ -1,10 +1,12 @@
 import json
 import requests
 import streamlit as st
+import time
+
 
 API_BASE = "http://127.0.0.1:8000"
 
-st.set_page_config(page_title="RepoMind — Codebase Intelligence", page_icon="🧠", layout="wide")
+st.set_page_config(page_title="RepoMind — Codebase Intelligence", page_icon=" ", layout="wide")
 
 
 def fetch_repos() -> list[dict]:
@@ -34,7 +36,7 @@ if "messages" not in st.session_state:
     st.session_state.messages = {}
 
 with st.sidebar:
-    st.title("🧠 RepoMind")
+    st.title("RepoMind")
     st.caption("AST Hybrid RAG + Incremental Git Sync + SQLite Cache")
 
     st.subheader("⚙️ Compute & Retrieval")
@@ -111,7 +113,7 @@ with st.sidebar:
 
         sync_col1, sync_col2 = st.columns(2)
         with sync_col1:
-            if st.button("🔄 Sync Diff", use_container_width=True, help="Fetch latest commits and embed only modified files"):
+            if st.button("Sync Difference", use_container_width=True, help="Fetch latest commits and embed only modified files"):
                 with st.spinner("Checking git diff..."):
                     resp = requests.post(
                         f"{API_BASE}/ingest",
@@ -133,7 +135,7 @@ with st.sidebar:
                         st.error(extract_error_detail(resp, "Sync failed."))
 
         with sync_col2:
-            if st.button("🧹 Clear Cache", use_container_width=True, help="Clear cached SQLite answers for this repo"):
+            if st.button("Clear Cache", use_container_width=True, help="Clear cached SQLite answers for this repo"):
                 requests.delete(f"{API_BASE}/cache", params={"repo_id": selected_repo["repo_id"]}, timeout=5)
                 st.toast("SQLite answer cache cleared for this repository.")
 
@@ -172,7 +174,8 @@ if prompt:
     st.session_state.messages[repo_id].append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
-
+        start_time = time.perf_counter()
+    
     with st.chat_message("assistant"):
         stream_state = {"citations": [], "device": "", "error": None}
 
@@ -236,3 +239,5 @@ if prompt:
                 "citations": citations,
                 "device": stream_state["device"],
             })
+        elapsed = time.perf_counter() - start_time
+        st.caption(f"⚡ {elapsed:.2f}s")
