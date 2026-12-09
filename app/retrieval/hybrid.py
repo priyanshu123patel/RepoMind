@@ -146,7 +146,6 @@ class HybridCodeRetriever:
 
         self._rebuild_bm25()
         return len(chunks)
-
     def update_files(
             self,
             files_to_delete: list[str],
@@ -189,6 +188,7 @@ class HybridCodeRetriever:
             )
             self._rebuild_bm25()
             return self.collection.count()
+
     def _rebuild_bm25(self) -> None:
         all_data = self.collection.get(include=["documents", "metadatas"])
         ids = all_data["ids"] or []
